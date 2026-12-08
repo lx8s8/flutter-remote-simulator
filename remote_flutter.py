@@ -12,6 +12,7 @@ import plistlib
 import re
 import shlex
 import sys
+import time
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 SIMCTL = ("/usr/bin/xcrun", "simctl")
@@ -21,14 +22,23 @@ SSH = ("/usr/bin/ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=5",
        "-oServerAliveInterval=10", "-oServerAliveCountMax=3")
 RSYNC = ("/usr/bin/rsync", "-a", "--checksum", "--rsync-path=/usr/bin/rsync",
          "-e", shlex.join(SSH))
+SSH_ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 class Settings:
     def __init__(self, values):
         self.project = Path(values["project"]).expanduser().resolve()
         self.sdk = self.project / ".fvm/flutter_sdk"
         self.host = values["host"]
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", self.host):
-            raise ValueError("Set host to the Mac's SSH config alias.")
+        self.fallback_host = values.get("fallback_host")
+        if not SSH_ALIAS.fullmatch(self.host) or (
+            self.fallback_host and not SSH_ALIAS.fullmatch(self.fallback_host)
+        ):
+            raise ValueError("Use SSH config aliases for both connections.")
+        if self.fallback_host == self.host:
+            raise ValueError("The fallback SSH alias must be different from the primary alias.")
+        self._selected_host = None
+        self._checked_at = float("-inf")
+        self._route_lock = None
         self.label = values.get("label", "Remote Mac")
         self.android = values.get("android", False)
         self.device_scope = values.get("devices", "used")
@@ -52,8 +62,45 @@ class Settings:
         self.sync_roots = values.get("sync_roots", ["lib", "assets", "ios", "module", "packages"])
         self.overlay = Path(values["overlay"]).expanduser().resolve()
 
-    def ssh(self, *args):
-        return (*SSH, self.host, shlex.join(args))
+    def ssh(self, *args, host=None):
+        return (*SSH, host or self.host, shlex.join(args))
+
+    async def selected_host(self, *, refresh=False):
+        if not self.fallback_host:
+            return self.host
+        if self._route_lock is None:
+            self._route_lock = asyncio.Lock()
+        async with self._route_lock:
+            if not refresh and self._selected_host and time.monotonic() - self._checked_at < 2:
+                return self._selected_host
+            for host in (self.host, self.fallback_host):
+                try:
+                    await capture(
+                        (*SSH, "-oConnectionAttempts=1", host, "/usr/bin/true"), timeout=2.5
+                    )
+                except (CommandError, asyncio.TimeoutError):
+                    continue
+                self._selected_host = host
+                self._checked_at = time.monotonic()
+                return host
+            self._selected_host = None
+            raise RuntimeError(f"SSH unavailable via {self.host} and {self.fallback_host}.")
+
+    async def remote(self, *args, data=None, timeout=None, host=None):
+        chosen = host or await self.selected_host()
+        return await capture(self.ssh(*args, host=chosen), data, timeout)
+
+    async def transfer(self, *args, destination, data=None):
+        host = await self.selected_host()
+        try:
+            return await capture((*RSYNC, *args, f"{host}:{destination}"), data, timeout=240)
+        except CommandError as error:
+            if not self.fallback_host or error.returncode not in (10, 12, 30, 35, 255):
+                raise
+            alternate = await self.selected_host(refresh=True)
+            if alternate == host:
+                raise
+            return await capture((*RSYNC, *args, f"{alternate}:{destination}"), data, timeout=240)
 
     @property
     def flutter(self):
@@ -84,6 +131,12 @@ def messages(line):
     return data if isinstance(data, list) else []
 
 
+class CommandError(RuntimeError):
+    def __init__(self, returncode, message):
+        super().__init__(message)
+        self.returncode = returncode
+
+
 async def capture(command, data=None, timeout=None):
     proc = await asyncio.create_subprocess_exec(
         *command, stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
@@ -97,7 +150,10 @@ async def capture(command, data=None, timeout=None):
         await proc.communicate()
         raise
     if proc.returncode:
-        raise RuntimeError(stderr.decode(errors="replace").strip() or f"{command[0]} exited {proc.returncode}")
+        raise CommandError(
+            proc.returncode,
+            stderr.decode(errors="replace").strip() or f"{command[0]} exited {proc.returncode}",
+        )
     return stdout
 
 
@@ -145,8 +201,8 @@ print(json.dumps(payload))
 
 
 async def simulators(settings):
-    raw = await capture(settings.ssh("/usr/bin/python3", "-c", SIMULATOR_INVENTORY,
-                                     settings.device_scope), timeout=12)
+    raw = await settings.remote("/usr/bin/python3", "-c", SIMULATOR_INVENTORY,
+                                settings.device_scope, timeout=12)
     found = {}
     for runtime, devices in json.loads(raw)["devices"].items():
         if "SimRuntime.iOS-" not in runtime:
@@ -316,9 +372,7 @@ class Workspace:
             raise RuntimeError("Use an FVM version or revision without path separators.")
 
     async def prepare(self, create=True):
-        home = Path(os.fsdecode(await capture(
-            self.settings.ssh("/usr/bin/printenv", "HOME"), timeout=12
-        )).strip())
+        home = Path(os.fsdecode(await self.settings.remote("/usr/bin/printenv", "HOME", timeout=12)).strip())
         if not home.is_absolute():
             raise RuntimeError("The remote SSH session did not provide a valid home path.")
         root = home / self.settings.remote_cache
@@ -328,8 +382,8 @@ class Workspace:
         self.remote_flutter = str(remote_sdk / "bin/flutter")
         local_version = json.loads((self.settings.sdk / "bin/cache/flutter.version.json").read_text())
         try:
-            remote_version = json.loads(await capture(
-                self.settings.ssh("/bin/cat", str(remote_sdk / "bin/cache/flutter.version.json")),
+            remote_version = json.loads(await self.settings.remote(
+                "/bin/cat", str(remote_sdk / "bin/cache/flutter.version.json"),
                 timeout=12,
             ))
         except RuntimeError as error:
@@ -341,8 +395,7 @@ class Workspace:
                 "Update the FVM pin or align both caches before starting debug."
             )
         if create:
-            await capture(self.settings.ssh("/bin/mkdir", "-p", self.source, str(self.staging)),
-                          timeout=12)
+            await self.settings.remote("/bin/mkdir", "-p", self.source, str(self.staging), timeout=12)
 
     async def sync(self):
         tracked, untracked = await asyncio.gather(
@@ -360,16 +413,14 @@ class Workspace:
             if any(character in name for character in "\n\r"):
                 raise RuntimeError("Source filename has a newline; rsync cannot synchronize it.")
             paths.append(name)
-        await capture((*RSYNC, "--files-from=-", str(self.project) + "/",
-                       f"{self.settings.host}:{shlex.quote(self.source + '/')}"),
-                      os.fsencode("\n".join(paths) + "\n"), timeout=240)
-        await capture(self.settings.ssh("/usr/bin/python3", "-c", SYNC_MANIFEST, self.source,
-                                        self.settings.legacy_manifest),
-                      json.dumps(paths).encode())
+        await self.settings.transfer("--files-from=-", str(self.project) + "/",
+                                     destination=shlex.quote(self.source + "/"),
+                                     data=os.fsencode("\n".join(paths) + "\n"))
+        await self.settings.remote("/usr/bin/python3", "-c", SYNC_MANIFEST, self.source,
+                                   self.settings.legacy_manifest, data=json.dumps(paths).encode())
 
-    def flutter(self, args):
-        return self.settings.ssh("/usr/bin/python3", "-c", RUN_ON_MINI, self.source,
-                                 self.remote_flutter, *args)
+    def flutter_args(self, args):
+        return ("/usr/bin/python3", "-c", RUN_ON_MINI, self.source, self.remote_flutter, *args)
 
     async def upload(self, app):
         with (app / "Info.plist").open("rb") as stream:
@@ -382,16 +433,16 @@ class Workspace:
         # This directory is separate from the simulator's installed app.
         self.bundle = str(self.staging / app.name)
         destination = shlex.quote(self.bundle + "/")
-        await capture(self.settings.ssh("/bin/mkdir", "-p", self.bundle))
-        await capture((*RSYNC, "--delete", str(app) + "/",
-                       f"{self.settings.host}:{destination}"), timeout=240)
+        await self.settings.remote("/bin/mkdir", "-p", self.bundle)
+        await self.settings.transfer("--delete", str(app) + "/", destination=destination)
 
 
 class Services:
     """Expose only this Flutter session's remote loopback services locally."""
 
-    def __init__(self, settings):
+    def __init__(self, settings, ssh_host=None):
         self.settings = settings
+        self.ssh_host = ssh_host
         self.servers = {}
         self.connections = set()
 
@@ -421,7 +472,7 @@ class Services:
         tasks = set()
         try:
             proc = await asyncio.create_subprocess_exec(
-                *self.settings.ssh("/usr/bin/nc", host, str(port)),
+                *self.settings.ssh("/usr/bin/nc", host, str(port), host=self.ssh_host),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -446,14 +497,17 @@ class Services:
                     proc.kill()
                     await proc.wait()
 
-    async def close(self):
-        for server in self.servers.values():
-            server.close()
-        await asyncio.gather(*(server.wait_closed() for server in self.servers.values()))
+    async def close_connections(self):
         connections = list(self.connections)
         for task in connections:
             task.cancel()
         await asyncio.gather(*connections, return_exceptions=True)
+
+    async def close(self):
+        for server in self.servers.values():
+            server.close()
+        await asyncio.gather(*(server.wait_closed() for server in self.servers.values()))
+        await self.close_connections()
 
 
 ANDROID_EMULATORS = r"""
@@ -505,8 +559,8 @@ def parse_adb_devices(output):
     return records
 
 
-async def android_emulators(settings):
-    output = await capture(settings.ssh("/usr/bin/python3", "-c", ANDROID_EMULATORS), timeout=20)
+async def android_emulators(settings, host=None):
+    output = await settings.remote("/usr/bin/python3", "-c", ANDROID_EMULATORS, timeout=20, host=host)
     return {port: (name, state) for port, name, state in json.loads(output)}
 
 
@@ -544,7 +598,8 @@ class AndroidDiscovery:
 
     async def refresh(self):
         adb = local_adb()
-        visible = await android_emulators(self.settings)
+        host = await self.settings.selected_host()
+        visible = await android_emulators(self.settings, host)
         for port in self.mappings.keys() - visible.keys():
             await self.disconnect(port)
         attached = parse_adb_devices(await capture((adb, "devices"), timeout=8))
@@ -552,11 +607,15 @@ class AndroidDiscovery:
             if port not in self.mappings:
                 if state != "device":
                     continue
-                relay = Services(self.settings)
+                relay = Services(self.settings, host)
                 local_port = await relay.open("127.0.0.1", port)
                 self.mappings[port] = (f"127.0.0.1:{local_port}", relay, name)
-            serial, _relay, _name = self.mappings[port]
-            if state == "device" and attached.get(serial, ("offline",))[0] == "offline":
+            serial, relay, _name = self.mappings[port]
+            switched = relay.ssh_host != host
+            if switched:
+                relay.ssh_host = host
+                await relay.close_connections()
+            if state == "device" and (switched or attached.get(serial, ("offline",))[0] == "offline"):
                 if serial in attached:
                     await capture((adb, "disconnect", serial), timeout=8)
                 await capture((adb, "connect", serial), timeout=8)
@@ -708,8 +767,8 @@ class DebugRun:
             raise RuntimeError("This simulator is no longer available on the remote Mac.")
         console(f"[Remote iOS] Preparing {targets[self.guid][0]} on {self.settings.label}.")
         if targets[self.guid][2] == "Shutdown":
-            await capture(self.settings.ssh(*SIMCTL, "boot", self.guid), timeout=40)
-        await capture(self.settings.ssh(*SIMCTL, "bootstatus", self.guid, "-b"), timeout=180)
+            await self.settings.remote(*SIMCTL, "boot", self.guid, timeout=40)
+        await self.settings.remote(*SIMCTL, "bootstatus", self.guid, "-b", timeout=180)
         await self.workspace.prepare()
         if existing is None:
             console("[Remote iOS] Building the simulator app.")
@@ -720,15 +779,21 @@ class DebugRun:
         await self.workspace.sync()
         await self.workspace.upload(existing)
         try:
-            await capture(self.workspace.flutter(("pub", "get", "--offline", "--suppress-analytics")),
-                          timeout=120)
-        except RuntimeError:
+            await self.settings.remote(*self.workspace.flutter_args(("pub", "get", "--offline", "--suppress-analytics")),
+                                       timeout=120)
+        except CommandError as error:
+            if error.returncode == 255:
+                raise
             console("[Remote iOS] Fetching remote dependencies.")
-            await capture(self.workspace.flutter(("pub", "get", "--suppress-analytics")), timeout=300)
+            await self.settings.remote(*self.workspace.flutter_args(("pub", "get", "--suppress-analytics")),
+                                       timeout=300)
         forwarded = [*args, "--use-application-binary=" + self.workspace.bundle]
-        console("[Remote iOS] Launching remotely.")
+        host = await self.settings.selected_host()
+        self.services.ssh_host = host
+        console(f"[Remote iOS] Launching via {host}.")
         process = await asyncio.create_subprocess_exec(
-            *self.workspace.flutter(forwarded), stdin=asyncio.subprocess.PIPE,
+            *self.settings.ssh(*self.workspace.flutter_args(forwarded), host=host),
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, limit=2**22,
         )
         sender = asyncio.create_task(self.requests(await stdin_reader(), process))
@@ -737,9 +802,11 @@ class DebugRun:
             done, _pending = await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-            if sender in done:
-                return await asyncio.wait_for(process.wait(), 10)
-            return await process.wait()
+            timeout = 10 if sender in done else None
+            code = await asyncio.wait_for(process.wait(), timeout)
+            if code == 255 and self.settings.fallback_host:
+                console("[Remote iOS] SSH disconnected. Start Debug again to use the available link.", True)
+            return code
         finally:
             sender.cancel()
             receiver.cancel()

@@ -68,14 +68,18 @@ def install(project, args):
         raise RuntimeError("Run 'fvm install' and 'fvm use <version>' in the project first.")
     values = {
         "managed_by": MANAGED, "project": str(project), "overlay": str(root / "sdk"),
-        "host": args.host, "label": args.label, "devices": args.devices, "android": args.android,
+        "host": args.host, "fallback_host": args.fallback_host,
+        "label": args.label, "devices": args.devices, "android": args.android,
         "flavor": args.flavor, "dart_defines": args.dart_define,
         "app": args.app, "bundle_id": args.bundle_id, "remote_fvm": args.remote_fvm,
     }
     settings = Settings(values)
     existing = root.exists() or root.is_symlink()
     if existing:
-        installed_config(project)
+        _, previous = installed_config(project)
+        for key in ("remote_cache", "legacy_manifest", "sync_roots"):
+            if key in previous:
+                values[key] = previous[key]
     updating = root if existing else Path(tempfile.mkdtemp(prefix=".remote-ios-", dir=root.parent))
     try:
         with update_lock(updating):
@@ -98,6 +102,7 @@ def install(project, args):
 async def doctor(project):
     _, values = installed_config(project)
     settings = Settings(values)
+    print(f"Active SSH alias: {await settings.selected_host()}")
     if (project / "ios").is_dir():
         visible = await simulators(settings)
         workspace = Workspace(settings)
@@ -132,6 +137,7 @@ def main():
         command.add_argument("--project", required=True, type=Path)
         if name == "install":
             command.add_argument("--host", required=True, help="SSH config alias")
+            command.add_argument("--fallback-host", help="Backup SSH alias for the same Mac and account")
             command.add_argument("--label", default="Remote Mac")
             command.add_argument("--devices", choices=("used", "booted", "all"), default="used",
                                  help="Which iOS simulators to show")
