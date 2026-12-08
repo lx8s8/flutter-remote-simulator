@@ -4,11 +4,18 @@ import 'dart:io';
 
 const streams = ['Stdout', 'Stderr', 'Logging'];
 
-void emit(String text, {required bool error}) {
-  final lines = const LineSplitter().convert(text);
-  for (final line in lines.isEmpty ? [''] : lines) {
-    stdout.writeln(jsonEncode({'text': line, 'error': error}));
-  }
+void emitLine(String line, {required bool error}) {
+  stdout.writeln(jsonEncode({'text': line, 'error': error}));
+}
+
+StreamController<List<int>> outputLines({required bool error}) {
+  // VM events are byte chunks. Flutter sends the print text and newline separately.
+  final chunks = StreamController<List<int>>(sync: true);
+  chunks.stream
+      .transform(const Utf8Decoder(allowMalformed: true))
+      .transform(const LineSplitter())
+      .listen((line) => emitLine(line, error: error));
+  return chunks;
 }
 
 Future<void> main() async {
@@ -18,6 +25,10 @@ Future<void> main() async {
   final pending = <int>{};
   var stdoutSubscribed = false;
   final early = <Map<String, dynamic>>[];
+  final output = {
+    'Stdout': outputLines(error: false),
+    'Stderr': outputLines(error: true),
+  };
 
   void relay(Map<String, dynamic> params) {
     final event = params['event'] as Map<String, dynamic>;
@@ -26,10 +37,7 @@ Future<void> main() async {
       case 'Stderr':
         final bytes = event['bytes'] as String?;
         if (bytes != null) {
-          emit(
-            utf8.decode(base64.decode(bytes), allowMalformed: true),
-            error: params['streamId'] == 'Stderr',
-          );
+          output[params['streamId']]!.add(base64.decode(bytes));
         }
       case 'Logging':
         final record = event['logRecord'] as Map<String, dynamic>;
@@ -37,7 +45,10 @@ Future<void> main() async {
         final text = message?['valueAsString'] as String?;
         if (text != null) {
           final level = int.tryParse('${record['level']}') ?? 0;
-          emit(text, error: level >= 1000);
+          final lines = const LineSplitter().convert(text);
+          for (final line in lines.isEmpty ? [''] : lines) {
+            emitLine(line, error: level >= 1000);
+          }
         }
     }
   }
@@ -68,7 +79,7 @@ Future<void> main() async {
       if (pending.isNotEmpty) continue;
       if (!stdoutSubscribed) {
         await socket.close();
-        return;
+        break;
       }
       stdout.writeln('ready');
       for (final params in early) {
@@ -78,4 +89,5 @@ Future<void> main() async {
       await stdout.flush();
     }
   }
+  await Future.wait(output.values.map((stream) => stream.close()));
 }
