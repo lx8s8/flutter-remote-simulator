@@ -511,33 +511,64 @@ class Services:
 
 
 ANDROID_EMULATORS = r"""
-import json, os, pathlib, re, subprocess, sys
+import json, os, pathlib, re, socket, subprocess, sys
 sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
 adb = pathlib.Path(sdk or pathlib.Path.home() / "Library/Android/sdk") / "platform-tools/adb"
 if not os.access(adb, os.X_OK):
     sys.exit("Install Android SDK Platform-Tools on the remote Mac.")
-found = []
-for line in subprocess.check_output([str(adb), "devices", "-l"], text=True, timeout=6).splitlines():
-    match = re.match(r"^(emulator-(\d{4,5}))\s+(device|offline)(?:\s|$)", line)
-    if not match:
-        continue
-    serial, number, state = match.groups()
-    port = int(number)
-    if not (5554 <= port < 65534 and port % 2 == 0):
-        continue
-    model = re.search(r"\bmodel:(\S+)", line)
-    name = model[1].replace("_", " ") if model else "Android Emulator"
+
+def adb_servers():
+    servers = {("127.0.0.1", 5037)}
+    listeners = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-c", "adb", "-iTCP", "-sTCP:LISTEN", "-Fn"],
+        capture_output=True, text=True, timeout=3,
+    )
+    for line in listeners.stdout.splitlines():
+        match = re.fullmatch(r"n(127\.0\.0\.1|\[::1\]|\*):(\d+)", line)
+        if match:
+            host, port = match.groups()
+            servers.add(("127.0.0.1" if host == "*" else host.strip("[]"), int(port)))
+    return sorted(servers)
+
+def device_lines(server):
+    # Query the existing server without starting or replacing an ADB server.
+    try:
+        with socket.create_connection(server, timeout=1.5) as conn, conn.makefile("rb") as reader:
+            conn.sendall(b"000ehost:devices-l")
+            if reader.read(4) == b"OKAY":
+                length = int(reader.read(4), 16)
+                return reader.read(length).decode(errors="replace").splitlines()
+    except (OSError, ValueError):
+        pass
+    return []
+
+found = {}
+for server in adb_servers():
+    for line in device_lines(server):
+        match = re.match(r"^emulator-(\d{4,5})\s+(device|offline)(?:\s|$)", line)
+        if not match:
+            continue
+        port, state = int(match[1]), match[2]
+        if not (5554 <= port < 65534 and port % 2 == 0):
+            continue
+        if port not in found or found[port][1] == "offline":
+            model = re.search(r"\bmodel:(\S+)", line)
+            name = model[1].replace("_", " ") if model else "Android Emulator"
+            found[port] = (name, state)
+
+devices = []
+for port, (name, state) in found.items():
     if state == "device":
         try:
-            result = subprocess.run([str(adb), "-s", serial, "emu", "avd", "name"],
+            result = subprocess.run([str(adb), "-s", f"emulator-{port}", "emu", "avd", "name"],
                                     capture_output=True, text=True, timeout=1)
             lines = result.stdout.splitlines()
             if result.returncode == 0 and lines and lines[-1] == "OK" and len(lines) > 1:
                 name = lines[0]
         except subprocess.TimeoutExpired:
             pass
-    found.append((port + 1, name, state))
-print(json.dumps(found))
+    devices.append((port + 1, name, state))
+print(json.dumps(devices))
 """
 
 
@@ -610,7 +641,9 @@ class AndroidDiscovery:
                 relay = Services(self.settings, host)
                 local_port = await relay.open("127.0.0.1", port)
                 self.mappings[port] = (f"127.0.0.1:{local_port}", relay, name)
-            serial, relay, _name = self.mappings[port]
+            serial, relay, previous_name = self.mappings[port]
+            if state == "device" and name != previous_name:
+                self.mappings[port] = (serial, relay, name)
             switched = relay.ssh_host != host
             if switched:
                 relay.ssh_host = host
